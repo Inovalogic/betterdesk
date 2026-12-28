@@ -1,0 +1,102 @@
+BetterDesk — Licensing Information
+===================================
+
+Copyright (c) 2025-2026 UNITRONIX (Krzysztof Nienartowicz)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version.
+
+---
+
+## License status (development)
+
+BetterDesk is transitioning to **AGPL-3.0** across the entire project
+(server, web console, agents, clients, SDKs, and tooling).
+
+- **Development branch:** AGPL-3.0 applies to all commits on the active
+  development branch as of June 2026.
+- **Stable releases:** **v3.4.0** is the first stable release under **AGPL-3.0**.
+  Releases **v3.3.x and earlier** remain under **Apache License 2.0** as
+  published in their release artifacts.
+- **Sponsor Commercial Grant (optional, low-admin):** GitHub Sponsors **Bronze
+  ($50/mo) and above**, plus Honorary Supporters — see
+  [docs/COMMERCIAL-GRANT.md](docs/COMMERCIAL-GRANT.md). $5 / $15 tiers and Buy
+  Me a Coffee do not include the grant.
+- **Paid commercial license:** May be added later for special cases; not required
+  for normal sponsor use.
+
+Third-party contributions previously merged under other terms have been
+withdrawn and recreated by the maintainer under AGPL-3.0 where applicable.
+
+---
+
+## Clean-room implementation notice
+
+BetterDesk Server (`betterdesk-server/`) is an independent, clean-room
+implementation of the RustDesk rendezvous and relay protocol. It contains
+**no code derived from the RustDesk project**.
+
+BetterDesk Console (`web-nodejs/`) is an entirely original Node.js/Express
+web application with no code-level dependency on RustDesk.
+
+Protocol definitions (`.proto` files) describe message formats for
+interoperability and are not derived from any copyrighted source code.
+
+---
+
+## Archive directory exclusion
+
+The `archive/` directory (excluded from distribution via `.gitignore`) may
+contain deprecated code from earlier development phases, including legacy
+Rust-based server binaries and source code. Those files retain their original
+licensing and are never included in releases, packages, or Docker images.
+
+---
+
+## Trademark notice
+
+"RustDesk" is a trademark of the RustDesk Team. BetterDesk is an independent
+project that implements the RustDesk protocol for client compatibility. Use of
+the name "RustDesk" in this project is purely descriptive and does not imply
+affiliation with or endorsement by the RustDesk Team.
+
+---
+
+## Component licenses
+
+| Component | License | Location |
+|-----------|---------|----------|
+| BetterDesk Server (Go) | AGPL-3.0 | `betterdesk-server/` |
+| BetterDesk Console (Node.js) | AGPL-3.0 | `web-nodejs/` |
+| BetterDesk Agent | AGPL-3.0 | `betterdesk-agent/` |
+| BetterDesk Support Agent | AGPL-3.0 | `betterdesk-support-agent/` |
+| CDAP SDKs | AGPL-3.0 | `sdks/` |
+| CDAP Bridges | AGPL-3.0 | `bridges/` |
+
+---
+
+## Third-party dependencies
+
+### Go server dependencies
+- coder/websocket — ISC License
+- jackc/pgx/v5 — MIT License
+- golang.org/x/crypto — BSD-3-Clause
+- google.golang.org/protobuf — BSD-3-Clause
+- modernc.org/sqlite — BSD-3-Clause
+
+### Node.js console dependencies
+- express, bcrypt, better-sqlite3, helmet, ws, otplib, pg — MIT License
+- ejs — Apache-2.0 License
+- tweetnacl — Unlicense
+
+### Frontend
+- Material Icons — Apache-2.0 License (Google Inc.)
+
+---
+
+## Full license text
+
+The full text of the GNU Affero General Public License v3.0 is in the LICENSE file.
+

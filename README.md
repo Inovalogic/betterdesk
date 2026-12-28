@@ -5,7 +5,7 @@ CDESK. This repository contains only the server, not the applications that conne
 
 | | |
 |---|---|
-| This version | `3.5.4-cdesk.8859`, published 2026-12-28 |
+| This version | `3.5.4-cdesk.8861`, published 2026-12-28 |
 | Based on | [UNITRONIX/BetterDesk](https://github.com/UNITRONIX/BetterDesk) `v3.5.4` |
 | Modified | since October 2026, see the list below |
 
@@ -37,9 +37,9 @@ This is not the upstream project. For a general purpose server, its documentatio
 
 ```bash
 docker build \
-  --build-arg BETTERDESK_PRODUCT_VERSION="3.5.4-cdesk.8859" \
-  --build-arg BETTERDESK_IMAGE_VERSION="3.5.4-cdesk.8859" \
-  -t betterdesk:"3.5.4-cdesk.8859" .
+  --build-arg BETTERDESK_PRODUCT_VERSION="3.5.4-cdesk.8861" \
+  --build-arg BETTERDESK_IMAGE_VERSION="3.5.4-cdesk.8861" \
+  -t betterdesk:"3.5.4-cdesk.8861" .
 ```
 
 Tests:
@@ -68,8 +68,7 @@ In a RustDesk client set the ID server and the relay server to `wss://<domain>/w
 ## License
 
 [GNU Affero General Public License v3](LICENSE). Modifications Copyright © 2026 Inova Logic, s.r.o. The original
-BetterDesk copyright notices are retained. Third-party components remain subject to their own licenses.
-
+copyright and licensing notices are in [NOTICE](NOTICE). Third-party components remain subject to their own licenses.
 
 "RustDesk" is a trademark of the RustDesk Team. Neither the RustDesk Team nor the author of BetterDesk
 endorses this fork.
