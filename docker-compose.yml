@@ -1,0 +1,41 @@
+services:
+  betterdesk:
+    image: ${BD_IMAGE:?set BD_IMAGE in .env}
+    container_name: betterdesk
+    # Signal and relay over WebSocket, reachable only through the reverse proxy
+    expose: ["21118", "21119"]
+    environment:
+      - NODE_ENV=production
+      - PANEL_ENABLED=false
+      - API_ENABLED=false
+      - ENCRYPTED_ONLY=1
+      - SERVER_BACKEND=betterdesk
+      - RUSTDESK_PATH=/opt/rustdesk
+      - DATA_DIR=/app/data
+      - DB_PATH=/opt/rustdesk/db_v2.sqlite3
+      - ALWAYS_USE_RELAY=Y
+      - RELAY_SERVERS=wss://${BD_DOMAIN:?set BD_DOMAIN in .env}/ws/relay
+      - TRUST_PROXY=Y
+      - TRUSTED_PROXIES=${BD_TRUSTED_PROXIES:?set BD_TRUSTED_PROXIES in .env}
+      - PUBLIC_SERVER_ID=${BD_DOMAIN}
+      - PUBLIC_RELAY_SERVER=${BD_DOMAIN}
+      - PUBLIC_API_URL=https://${BD_DOMAIN}
+      - ENROLLMENT_MODE=open
+      # The relay sees every connection from the address of the proxy
+      - RELAY_MAX_CONNS_PER_IP=0
+      - WS_ALLOWED_ORIGINS=https://${BD_DOMAIN}
+      - API_WS_ALLOWED_ORIGINS=https://${BD_DOMAIN}
+      # Connect only to hosts authorized by a file, see betterdesk-server/cmauthz/cmauthz.go.
+      # The directory must be writable for UID 10001 and closed to other users.
+      # - CM_AUTHZ_DIR=/var/lib/cm-authz
+    volumes:
+      - ./data/betterdesk:/opt/rustdesk
+      - ./data/console:/app/data
+      # - ./data/authz:/var/lib/cm-authz
+    networks: [proxy]
+    restart: unless-stopped
+
+networks:
+  proxy:
+    external: true
+    name: ${BD_NETWORK:-proxy}

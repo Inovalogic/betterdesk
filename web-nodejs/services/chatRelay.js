@@ -1,0 +1,580 @@
+/**
+ * BetterDesk Console — Instant Chat WebSocket Relay (v2)
+ *
+ * Bridges agent WebSocket connections with server-side persistent storage.
+ * Messages are persisted via the Go server REST API so they survive restarts.
+ *
+ * Endpoints:
+ *   WS /ws/chat/<device_id>              — agent connection, needs the token of the device
+ *   WS /ws/chat-operator/<device_id>     — operator browser connection
+ *
+ * Protocol (JSON text frames):
+ *   Agent/Operator → Server:
+ *     { "type": "hello",        "device_id": "ABC", "capabilities": [...] }
+ *     { "type": "message",      "text": "hello", "conversation_id": "..." }
+ *     { "type": "typing",       "conversation_id": "..." }
+ *     { "type": "get_contacts" }
+ *     { "type": "get_history",  "conversation_id": "..." }
+ *     { "type": "mark_read",    "conversation_id": "..." }
+ *     { "type": "create_group", "name": "...", "member_ids": [...] }
+ *
+ *   Server → Client:
+ *     { "type": "message",  "id": N, "from": "...", "text": "...", "timestamp": N }
+ *     { "type": "history",  "conversation_id": "...", "messages": [...] }
+ *     { "type": "contacts", "contacts": [...] }
+ *     { "type": "groups",   "groups": [...] }
+ *     { "type": "status",   "agent_connected": true|false }
+ *     { "type": "typing",   "from": "..." }
+ *     { "type": "presence", "device_id": "...", "online": true|false }
+ */
+
+'use strict';
+
+const WebSocket = require('ws');
+const { verifyDeviceWsAuth } = require('../lib/deviceTokenAuth');
+const { canReachDevice } = require('../lib/deviceAccess');
+const { roleHasPermission } = require('../middleware/auth');
+const { createSocketServer, openForUser, refuseUpgrade, deviceIdFromPath, deviceTokenFromUpgrade } = require('../lib/wsAccess');
+
+const log = {
+    info:  (...a) => console.log('[Chat]', ...a),
+    warn:  (...a) => console.warn('[Chat]', ...a),
+    error: (...a) => console.error('[Chat]', ...a),
+};
+
+const MAX_TEXT_BYTES = 8192;
+const PING_INTERVAL = 30000;
+const HISTORY_LIMIT = 500; // in-memory fallback
+const PANEL_ROOM = 'panel'; // the chat page, not one device
+const OPERATOR_FRAMES = new Set(['message', 'typing', 'key_exchange', 'read_receipt', 'file_share']);
+
+// device_id → { agentWs, operatorWss, messages (fallback ring buffer) }
+const rooms = new Map();
+
+// Reference to betterdeskApi for Go server calls
+let goApi = null;
+
+function getRoom(deviceId) {
+    if (!rooms.has(deviceId)) {
+        rooms.set(deviceId, { agentWs: null, operatorWss: new Set(), messages: [] });
+    }
+    return rooms.get(deviceId);
+}
+
+function appendMessage(room, msg) {
+    room.messages.push(msg);
+    if (room.messages.length > HISTORY_LIMIT) {
+        room.messages.splice(0, room.messages.length - HISTORY_LIMIT);
+    }
+}
+
+function broadcast(room, data, excludeWs = null) {
+    const text = JSON.stringify(data);
+    const send = (ws) => {
+        if (ws && ws !== excludeWs && ws.readyState === WebSocket.OPEN) {
+            ws.send(text);
+        }
+    };
+    if (room.agentWs) send(room.agentWs);
+    room.operatorWss.forEach(send);
+}
+
+function sendTo(ws, data) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(data));
+    }
+}
+
+function setupPing(ws) {
+    const timer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.ping();
+        else clearInterval(timer);
+    }, PING_INTERVAL);
+    ws.on('close', () => clearInterval(timer));
+}
+
+// Persist message to Go server
+async function persistMessage(msg) {
+    if (!goApi) return;
+    try {
+        await goApi.post('/chat/messages', {
+            conversation_id: msg.conversation_id || msg.from || 'operator',
+            from_id: msg.from || 'unknown',
+            from_name: msg.from_name || msg.from || '',
+            to_id: msg.to_id || '',
+            text: msg.text || '',
+        });
+    } catch (e) {
+        log.warn('Failed to persist chat message:', e.message);
+    }
+}
+
+// Load history from Go server
+async function loadHistory(conversationId) {
+    if (!goApi) return null;
+    try {
+        const resp = await goApi.get(`/chat/history/${encodeURIComponent(conversationId)}?limit=100`);
+        return resp.data;
+    } catch (e) {
+        log.warn('Failed to load chat history:', e.message);
+        return null;
+    }
+}
+
+// A device sees the support contact only, not the other devices and accounts.
+const SUPPORT_CONTACT = {
+    id: 'operator',
+    name: 'Support',
+    hostname: '',
+    online: true,
+    unread: 0,
+    avatar_color: '#4f6ef7',
+    role: 'operator',
+};
+
+function sendContacts(ws) {
+    sendTo(ws, { type: 'contacts', contacts: [{ ...SUPPORT_CONTACT, last_seen: Date.now() }] });
+}
+
+/**
+ * Conversation a device may use: its own, or a group it belongs to. Returns null otherwise.
+ */
+async function deviceConversation(deviceId, requested) {
+    if (!requested || requested === 'operator' || requested === deviceId) return deviceId;
+    const data = await loadGroups(deviceId);
+    const member = data && Array.isArray(data.groups) && data.groups.some((g) => g.id === requested);
+    return member ? requested : null;
+}
+
+// Load groups from Go server
+async function loadGroups(deviceId) {
+    if (!goApi) return null;
+    try {
+        const resp = await goApi.get(`/chat/groups/${encodeURIComponent(deviceId)}`);
+        return resp.data;
+    } catch (e) {
+        log.warn('Failed to load chat groups:', e.message);
+        return null;
+    }
+}
+
+/** The same for an operator: a device in its scope or a group it belongs to. */
+async function operatorConversation(user, deviceId, requested) {
+    const id = requested || deviceId;
+    if (!id || id === PANEL_ROOM) return null;
+    if (String(id).startsWith('group:')) {
+        const data = await loadGroups(`operator:${user.username}`);
+        return data && Array.isArray(data.groups) && data.groups.some((g) => g.id === id) ? id : null;
+    }
+    return await canReachDevice(user, id, 'chat.access') ? id : null;
+}
+
+/** Operators of the shared room get only conversations they may read. */
+async function broadcastFromOperator(room, data, sender) {
+    const text = JSON.stringify(data);
+    for (const ws of [room.agentWs, ...room.operatorWss]) {
+        if (!ws || ws === sender || ws.readyState !== WebSocket.OPEN) continue;
+        if (ws.user && !await operatorConversation(ws.user, data.conversation_id)) continue;
+        ws.send(text);
+    }
+}
+
+// --- Agent handler ---
+
+function handleAgentConnection(ws, deviceId) {
+    const room = getRoom(deviceId);
+
+    if (room.agentWs && room.agentWs.readyState !== WebSocket.CLOSED) {
+        room.agentWs.close(1001, 'New agent connected');
+    }
+    room.agentWs = ws;
+
+    log.info(`Agent connected: ${deviceId}`);
+    broadcast(room, { type: 'status', agent_connected: true }, ws);
+    broadcast(room, { type: 'presence', device_id: deviceId, online: true }, ws);
+
+    // Send history from DB
+    loadHistory(deviceId).then(data => {
+        if (data && data.messages) {
+            sendTo(ws, { type: 'history', conversation_id: deviceId, messages: data.messages });
+        } else {
+            sendTo(ws, { type: 'history', messages: room.messages });
+        }
+    });
+
+    sendContacts(ws);
+
+    // Send groups
+    loadGroups(deviceId).then(data => {
+        if (data && data.groups) {
+            sendTo(ws, { type: 'groups', groups: data.groups });
+        }
+    });
+
+    setupPing(ws);
+
+    ws.on('message', (data, isBinary) => {
+        onFrame(data, isBinary).catch((err) => log.warn(`Frame of ${deviceId} failed: ${err.message}`));
+    });
+
+    async function onFrame(data, isBinary) {
+        if (isBinary || data.length > MAX_TEXT_BYTES) return;
+        let frame;
+        try { frame = JSON.parse(data.toString()); } catch { return; }
+        if (!frame || typeof frame !== 'object') return;
+
+        const conversationId = await deviceConversation(deviceId, frame.conversation_id);
+        if (!conversationId) {
+            sendTo(ws, { type: 'error', error: 'not a participant of this conversation' });
+            return;
+        }
+
+        switch (frame.type) {
+            case 'hello':
+                // Acknowledge the hello so the client knows the connection is alive
+                sendTo(ws, {
+                    type: 'welcome',
+                    device_id: deviceId,
+                    server_time: Date.now(),
+                    capabilities: ['multi_conversation', 'contacts', 'groups', 'history', 'e2e_encryption', 'read_receipts', 'typing', 'presence', 'file_share'],
+                });
+                break;
+
+            case 'message': {
+                const msg = {
+                    type: 'message',
+                    id: Date.now(),
+                    from: deviceId,
+                    from_name: deviceId,
+                    conversation_id: conversationId,
+                    text: String(frame.text || '').slice(0, 2048),
+                    timestamp: frame.timestamp || Date.now(),
+                };
+                appendMessage(room, msg);
+                broadcast(room, msg, ws);
+                persistMessage(msg);
+                break;
+            }
+
+            case 'typing':
+                broadcast(room, {
+                    type: 'typing',
+                    from: deviceId,
+                    conversation_id: conversationId,
+                }, ws);
+                break;
+
+            case 'get_contacts':
+                sendContacts(ws);
+                break;
+
+            case 'get_history':
+                loadHistory(conversationId).then(data => {
+                    if (data && data.messages) {
+                        sendTo(ws, {
+                            type: 'history',
+                            conversation_id: conversationId,
+                            messages: data.messages,
+                        });
+                    }
+                });
+                break;
+
+            case 'mark_read':
+                if (goApi) {
+                    goApi.post('/chat/read', {
+                        conversation_id: conversationId,
+                        reader_id: deviceId,
+                    }).catch(() => {});
+                }
+                break;
+
+            case 'create_group':
+                if (goApi && frame.name && Array.isArray(frame.member_ids)) {
+                    goApi.post('/chat/groups', {
+                        name: String(frame.name).slice(0, 100),
+                        members: frame.member_ids.filter((id) => /^operator:/.test(id)).slice(0, 50),
+                        created_by: deviceId,
+                    }).then(resp => {
+                        sendTo(ws, { type: 'group_created', ...resp.data });
+                        loadGroups(deviceId).then(data => {
+                            if (data && data.groups) {
+                                sendTo(ws, { type: 'groups', groups: data.groups });
+                            }
+                        });
+                    }).catch(() => {});
+                }
+                break;
+
+            // E2E key exchange: relay public key to operators
+            case 'key_exchange':
+                broadcast(room, {
+                    type: 'key_exchange',
+                    from: deviceId,
+                    public_key: frame.public_key,
+                    conversation_id: conversationId,
+                }, ws);
+                break;
+
+            // Read receipts
+            case 'read_receipt':
+                broadcast(room, {
+                    type: 'read_receipt',
+                    from: deviceId,
+                    message_ids: frame.message_ids || [],
+                    conversation_id: conversationId,
+                    timestamp: Date.now(),
+                }, ws);
+                if (goApi) {
+                    goApi.post('/chat/read', {
+                        conversation_id: conversationId,
+                        reader_id: deviceId,
+                        message_ids: frame.message_ids || [],
+                    }).catch(() => {});
+                }
+                break;
+
+            // Online presence broadcast
+            case 'presence_update':
+                broadcast(room, {
+                    type: 'presence',
+                    device_id: deviceId,
+                    online: frame.online !== false,
+                    status: frame.status || 'available',
+                    timestamp: Date.now(),
+                }, ws);
+                break;
+
+            // Encrypted file share: relay encrypted file metadata
+            case 'file_share':
+                broadcast(room, {
+                    type: 'file_share',
+                    from: deviceId,
+                    from_name: deviceId,
+                    conversation_id: conversationId,
+                    file_id: frame.file_id || ('file_' + Date.now()),
+                    file_name_encrypted: frame.file_name_encrypted || '',
+                    file_size: frame.file_size || 0,
+                    encrypted_metadata: frame.encrypted_metadata || '',
+                    timestamp: Date.now(),
+                }, ws);
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    ws.on('close', () => {
+        if (room.agentWs === ws) {
+            room.agentWs = null;
+            log.info(`Agent disconnected: ${deviceId}`);
+            broadcast(room, { type: 'status', agent_connected: false });
+            broadcast(room, { type: 'presence', device_id: deviceId, online: false });
+        }
+    });
+
+    ws.on('error', (err) => {
+        log.warn(`Agent WS error ${deviceId}: ${err.message}`);
+    });
+}
+
+// --- Operator handler ---
+
+function handleOperatorConnection(ws, deviceId, operatorName) {
+    const room = getRoom(deviceId);
+    room.operatorWss.add(ws);
+
+    log.info(`Operator ${operatorName} connected to ${deviceId}`);
+
+    // Send DB history
+    loadHistory(deviceId).then(data => {
+        if (data && data.messages) {
+            sendTo(ws, { type: 'history', conversation_id: deviceId, messages: data.messages });
+        } else {
+            sendTo(ws, { type: 'history', messages: room.messages });
+        }
+    });
+
+    sendTo(ws, {
+        type: 'status',
+        agent_connected: !!room.agentWs && room.agentWs.readyState === WebSocket.OPEN,
+    });
+
+    setupPing(ws);
+
+    ws.on('message', (data, isBinary) => {
+        onFrame(data, isBinary).catch((err) => log.warn(`Frame of ${operatorName} failed: ${err.message}`));
+    });
+
+    async function onFrame(data, isBinary) {
+        if (isBinary || data.length > MAX_TEXT_BYTES) return;
+        let frame;
+        try { frame = JSON.parse(data.toString()); } catch { return; }
+        if (!frame || !OPERATOR_FRAMES.has(frame.type)) return;
+
+        const conversationId = await operatorConversation(ws.user, deviceId, frame.conversation_id);
+        if (!conversationId) {
+            sendTo(ws, { type: 'error', error: 'not a participant of this conversation' });
+            return;
+        }
+
+        switch (frame.type) {
+            case 'message': {
+                const msg = {
+                    type: 'message',
+                    id: Date.now(),
+                    from: 'operator',
+                    from_name: operatorName,
+                    conversation_id: conversationId,
+                    operator: operatorName,
+                    text: String(frame.text || '').slice(0, 2048),
+                    timestamp: Date.now(),
+                };
+                appendMessage(room, msg);
+                await broadcastFromOperator(room, msg, ws);
+                persistMessage(msg);
+                break;
+            }
+
+            case 'typing':
+                await broadcastFromOperator(room, {
+                    type: 'typing',
+                    from: 'operator',
+                    operator: operatorName,
+                    conversation_id: conversationId,
+                }, ws);
+                break;
+
+            // E2E key exchange: relay operator public key to agents
+            case 'key_exchange':
+                await broadcastFromOperator(room, {
+                    type: 'key_exchange',
+                    from: 'operator',
+                    operator: operatorName,
+                    public_key: frame.public_key,
+                    conversation_id: conversationId,
+                }, ws);
+                break;
+
+            // Read receipts from operator
+            case 'read_receipt':
+                await broadcastFromOperator(room, {
+                    type: 'read_receipt',
+                    from: 'operator',
+                    operator: operatorName,
+                    message_ids: frame.message_ids || [],
+                    conversation_id: conversationId,
+                    timestamp: Date.now(),
+                }, ws);
+                break;
+
+            // Encrypted file share from operator
+            case 'file_share':
+                await broadcastFromOperator(room, {
+                    type: 'file_share',
+                    from: 'operator',
+                    from_name: operatorName,
+                    conversation_id: conversationId,
+                    file_id: frame.file_id || ('file_' + Date.now()),
+                    file_name_encrypted: frame.file_name_encrypted || '',
+                    file_size: frame.file_size || 0,
+                    encrypted_metadata: frame.encrypted_metadata || '',
+                    timestamp: Date.now(),
+                }, ws);
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    ws.on('close', () => {
+        room.operatorWss.delete(ws);
+        log.info(`Operator ${operatorName} left ${deviceId}`);
+    });
+
+    ws.on('error', (err) => {
+        log.warn(`Operator WS error ${deviceId}: ${err.message}`);
+    });
+}
+
+// --- Init ---
+
+function initChatRelay(server, sessionMiddleware, betterdeskApi) {
+    // Store API reference for persistence
+    if (betterdeskApi) {
+        goApi = betterdeskApi;
+        log.info('Chat persistence enabled via Go server API');
+    }
+
+    const wss = createSocketServer();
+    const { enforceOrigin } = require('../middleware/wsOrigin');
+    const { registerUpgradeHandler } = require('./wsUpgradeRouter');
+
+    registerUpgradeHandler(
+        server,
+        (pathname) => /^\/ws\/chat\/[^/]+$/.test(pathname) || /^\/ws\/chat-operator\/[^/]+$/.test(pathname),
+        (req, socket, head) => {
+            const url = new URL(req.url, `http://${req.headers.host}`);
+            const pathname = url.pathname;
+
+            const agentMatch = pathname.match(/^\/ws\/chat\/([^/]+)$/);
+            if (agentMatch) {
+                if (!enforceOrigin(req, socket, `chat-agent ${pathname}`)) return;
+                const deviceId = deviceIdFromPath(agentMatch[1]);
+                if (!deviceId) return refuseUpgrade(socket, 400);
+                verifyDeviceWsAuth(deviceId, deviceTokenFromUpgrade(req, url)).then((ok) => {
+                    if (!ok) return refuseUpgrade(socket, 401);
+                    wss.handleUpgrade(req, socket, head, (ws) => {
+                        wss.emit('connection', ws, req, 'agent', deviceId);
+                    });
+                }).catch(() => refuseUpgrade(socket, 500));
+                return;
+            }
+
+            const opMatch = pathname.match(/^\/ws\/chat-operator\/([^/]+)$/);
+            if (opMatch) {
+                if (!enforceOrigin(req, socket, `chat-operator ${pathname}`)) return;
+                const deviceId = deviceIdFromPath(opMatch[1]);
+                if (!deviceId) return refuseUpgrade(socket, 400);
+                const allowed = (user) => (deviceId === PANEL_ROOM
+                    ? roleHasPermission(user.role, 'chat.access')
+                    : canReachDevice(user, deviceId, 'chat.access'));
+                openForUser(sessionMiddleware, req, socket, allowed, (user) => {
+                    wss.handleUpgrade(req, socket, head, (ws) => {
+                        ws.user = user;
+                        wss.emit('connection', ws, req, 'operator', deviceId);
+                    });
+                });
+            }
+        }
+    );
+
+    wss.on('connection', (ws, req, role, deviceId) => {
+        if (role === 'agent') {
+            handleAgentConnection(ws, deviceId);
+        } else {
+            handleOperatorConnection(ws, deviceId, ws.user.username || 'operator');
+        }
+    });
+
+    log.info('Chat relay v2 initialized (persistent via Go API)');
+    return wss;
+}
+
+module.exports = {
+    operatorConversation,
+    initChatRelay,
+    getRoomState(deviceId) {
+        const room = rooms.get(deviceId);
+        if (!room) return null;
+        return {
+            agentConnected: !!room.agentWs && room.agentWs.readyState === WebSocket.OPEN,
+            operatorCount: room.operatorWss.size,
+            messageCount: room.messages.length,
+            lastMessages: room.messages.slice(-20),
+        };
+    },
+    getRooms: () => [...rooms.keys()],
+};

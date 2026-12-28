@@ -1,0 +1,375 @@
+/**
+ * BetterDesk Console - Users Routes Tests
+ */
+
+const request = require('supertest');
+const { createTestApp, withAuth } = require('./helpers');
+
+const mockDb = {
+    getAllUsers: jest.fn(),
+    getUserById: jest.fn(),
+    getUserByUsername: jest.fn(),
+    getAllUserGroups: jest.fn(),
+    getUserGroupByGuid: jest.fn(),
+    createUserGroup: jest.fn(),
+    updateUserGroup: jest.fn(),
+    deleteUserGroup: jest.fn(),
+    getUserGroupsForUser: jest.fn(),
+    setUserGroupMemberships: jest.fn(),
+    updateUserProfile: jest.fn().mockResolvedValue(undefined),
+    createUser: jest.fn(),
+    deleteUser: jest.fn().mockResolvedValue(undefined),
+    countAdmins: jest.fn().mockResolvedValue(2),
+    logAction: jest.fn().mockResolvedValue(undefined),
+};
+
+const mockUserSync = {
+    backfillFromGo: jest.fn().mockResolvedValue({ imported: 0 }),
+    resolveGoUserId: jest.fn(),
+    mirrorCreate: jest.fn(),
+    mirrorUpdate: jest.fn(),
+    mirrorDelete: jest.fn().mockResolvedValue({ ok: true }),
+    assertGoAllowsSuperAdminDelete: jest.fn().mockResolvedValue({ ok: true }),
+};
+
+const mockApiClient = jest.fn();
+
+jest.mock('../services/database', () => mockDb);
+jest.mock('../services/userSync', () => mockUserSync);
+jest.mock('../services/betterdeskApi', () => ({ apiClient: mockApiClient }));
+jest.mock('../services/authService', () => ({
+    validatePasswordStrength: jest.fn(() => ({ strength: 'strong', feedback: [] })),
+    hashPassword: jest.fn().mockResolvedValue('hashed'),
+}));
+jest.mock('../middleware/rateLimiter', () => ({
+    passwordChangeLimiter: (_req, _res, next) => next(),
+}));
+
+const usersRoutes = require('../routes/users.routes');
+
+describe('Users Routes', () => {
+    beforeEach(() => {
+        jest.clearAllMocks();
+        mockDb.getAllUsers.mockResolvedValue([
+            { id: 1, username: 'admin', role: 'super_admin', created_at: '2026-05-01', last_login: null },
+            { id: 12, username: 'operator1', role: 'operator', created_at: '2026-05-02', last_login: null },
+        ]);
+        mockDb.getAllUserGroups.mockResolvedValue([
+            { guid: 'volunteers', name: 'Volunteers', member_count: 1 },
+        ]);
+        mockDb.getUserGroupByGuid.mockResolvedValue({ guid: 'volunteers', name: 'Volunteers', note: '', member_count: 1 });
+        mockDb.createUserGroup.mockResolvedValue({ guid: 'new-group', name: 'New Group', note: 'Ops', member_count: 0 });
+        mockDb.updateUserGroup.mockResolvedValue({ guid: 'volunteers', name: 'Field Operators', note: 'Updated', member_count: 1 });
+        mockDb.deleteUserGroup.mockResolvedValue(true);
+        mockDb.getUserByUsername.mockResolvedValue(null);
+        mockDb.getUserGroupsForUser.mockImplementation(async (userId) => (
+            Number(userId) === 12 ? [{ guid: 'volunteers', name: 'Volunteers' }] : []
+        ));
+        mockDb.setUserGroupMemberships.mockResolvedValue([]);
+        mockDb.createUser.mockResolvedValue({ id: 22, username: 'viewer1', role: 'viewer' });
+    });
+
+    it('backfills Go users before returning the System Users list', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'server_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).get('/api/users');
+
+        expect(res.status).toBe(200);
+        expect(mockUserSync.backfillFromGo).toHaveBeenCalledTimes(1);
+        expect(res.body.data.users).toHaveLength(2);
+        expect(res.body.data.users[1].user_groups).toEqual(['volunteers']);
+    });
+
+    it('does not forbid server_admin from the Users management page', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'server_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).get('/users');
+
+        expect(res.status).not.toBe(403);
+        expect(res.status).not.toBe(401);
+    });
+
+    it('returns user groups for panel assignment UIs', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'server_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).get('/api/panel/user-groups');
+
+        expect(res.status).toBe(200);
+        expect(res.body.data.groups).toEqual([
+            expect.objectContaining({ guid: 'volunteers', name: 'Volunteers' }),
+        ]);
+    });
+
+    it('creates a user group from the panel API', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .post('/api/panel/user-groups')
+            .send({ name: 'New Group', note: 'Ops' });
+
+        expect(res.status).toBe(200);
+        expect(mockDb.createUserGroup).toHaveBeenCalledWith({ name: 'New Group', note: 'Ops', team_id: '' });
+        expect(res.body.data.group).toEqual(expect.objectContaining({ guid: 'new-group', name: 'New Group' }));
+    });
+
+    it('updates a user group from the panel API', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .patch('/api/panel/user-groups/volunteers')
+            .send({ name: 'Field Operators', note: 'Updated' });
+
+        expect(res.status).toBe(200);
+        expect(mockDb.getUserGroupByGuid).toHaveBeenCalledWith('volunteers');
+        expect(mockDb.updateUserGroup).toHaveBeenCalledWith('volunteers', { name: 'Field Operators', note: 'Updated', team_id: '' });
+        expect(res.body.data.group).toEqual(expect.objectContaining({ guid: 'volunteers', name: 'Field Operators' }));
+    });
+
+    it('deletes a user group from the panel API', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).delete('/api/panel/user-groups/volunteers');
+
+        expect(res.status).toBe(200);
+        expect(mockDb.getUserGroupByGuid).toHaveBeenCalledWith('volunteers');
+        expect(mockDb.deleteUserGroup).toHaveBeenCalledWith('volunteers');
+    });
+
+    it('stores user group memberships when creating a user', async () => {
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .post('/api/users')
+            .send({ username: 'viewer1', password: 'StrongPass123!', role: 'viewer', groupGuids: ['volunteers'] });
+
+        expect(res.status).toBe(200);
+        expect(mockDb.createUser).toHaveBeenCalledWith('viewer1', 'hashed', 'viewer');
+        expect(mockDb.setUserGroupMemberships).toHaveBeenCalledWith(22, ['volunteers']);
+    });
+
+    it('maps unique username constraint errors to username_exists', async () => {
+        const uniqueErr = new Error('duplicate key value violates unique constraint "users_username_key"');
+        uniqueErr.code = '23505';
+        mockDb.createUser.mockRejectedValue(uniqueErr);
+
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .post('/api/users')
+            .send({ username: 'Gerardo', password: 'StrongPass123!', role: 'viewer' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(String(res.body.error || '')).toMatch(/exists|username/i);
+        expect(mockUserSync.mirrorCreate).not.toHaveBeenCalled();
+    });
+
+    it('uses the Go user ID when assigning a local user to an organization', async () => {
+        mockDb.getUserById.mockResolvedValue({ id: 12, username: 'operator1', role: 'operator' });
+        mockUserSync.resolveGoUserId.mockResolvedValue(7);
+        mockApiClient.mockResolvedValue({
+            status: 201,
+            data: { id: 'org-user-1', server_user_id: 7, org_id: 'org-1' },
+        });
+
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .post('/api/users/12/organizations')
+            .send({ org_id: 'org-1', role: 'operator' });
+
+        expect(res.status).toBe(201);
+        expect(mockApiClient).toHaveBeenCalledWith({
+            method: 'post',
+            url: '/users/7/organizations',
+            data: { org_id: 'org-1', role: 'operator' },
+        });
+    });
+
+    it('updates user email via PATCH', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 12,
+            username: 'operator1',
+            role: 'operator',
+            auth_provider: 'local',
+        });
+
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .patch('/api/users/12')
+            .send({ email: 'operator1@example.com' });
+
+        expect(res.status).toBe(200);
+        expect(mockDb.updateUserProfile).toHaveBeenCalledWith(12, { email: 'operator1@example.com' });
+    });
+
+    it('rejects invalid email on PATCH', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 12,
+            username: 'operator1',
+            role: 'operator',
+            auth_provider: 'local',
+        });
+
+        const app = createTestApp();
+        withAuth(app, { id: 1, username: 'admin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)
+            .patch('/api/users/12')
+            .send({ email: 'not-an-email' });
+
+        expect(res.status).toBe(400);
+        expect(mockDb.updateUserProfile).not.toHaveBeenCalled();
+    });
+
+    it('deletes a user after successful Go mirror (Issue #315)', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 2,
+            username: 'admin',
+            role: 'admin',
+            password_hash: 'hash',
+        });
+        mockDb.countAdmins.mockResolvedValue(2);
+        mockUserSync.assertGoAllowsSuperAdminDelete.mockResolvedValue({ ok: true, goAdminCount: 2 });
+        mockUserSync.mirrorDelete.mockResolvedValue({ ok: true });
+
+        const app = createTestApp();
+        withAuth(app, { id: 99, username: 'otheradmin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).delete('/api/users/2');
+
+        expect(res.status).toBe(200);
+        expect(res.body.success).toBe(true);
+        expect(mockUserSync.assertGoAllowsSuperAdminDelete).toHaveBeenCalledWith('admin');
+        expect(mockUserSync.mirrorDelete).toHaveBeenCalledWith('admin');
+        expect(mockDb.deleteUser).toHaveBeenCalledWith(2);
+    });
+
+    it('refuses delete when Go still has only one Super Admin (Issue #315)', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 2,
+            username: 'admin',
+            role: 'admin',
+            password_hash: 'hash',
+        });
+        mockDb.countAdmins.mockResolvedValue(2);
+        mockUserSync.assertGoAllowsSuperAdminDelete.mockResolvedValue({
+            ok: false,
+            status: 409,
+            reason: 'last_admin_go',
+            goAdminCount: 1,
+        });
+
+        const app = createTestApp();
+        withAuth(app, { id: 99, username: 'otheradmin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).delete('/api/users/2');
+
+        expect(res.status).toBe(409);
+        expect(res.body.success).toBe(false);
+        expect(res.body.error).toBe('users.last_admin_go');
+        expect(mockDb.deleteUser).not.toHaveBeenCalled();
+        expect(mockUserSync.mirrorDelete).not.toHaveBeenCalled();
+    });
+
+    it('refuses delete and skips local delete when mirrorDelete returns 409', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 2,
+            username: 'admin',
+            role: 'admin',
+            password_hash: 'hash',
+        });
+        mockDb.countAdmins.mockResolvedValue(2);
+        mockUserSync.assertGoAllowsSuperAdminDelete.mockResolvedValue({ ok: true, goAdminCount: 2 });
+        mockUserSync.mirrorDelete.mockResolvedValue({ ok: false, status: 409, conflict: true });
+
+        const app = createTestApp();
+        withAuth(app, { id: 99, username: 'otheradmin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).delete('/api/users/2');
+
+        expect(res.status).toBe(409);
+        expect(res.body.error).toBe('users.last_admin_go');
+        expect(mockDb.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it('blocks deleting the last local Super Admin', async () => {
+        mockDb.getUserById.mockResolvedValue({
+            id: 1,
+            username: 'admin',
+            role: 'super_admin',
+        });
+        mockDb.countAdmins.mockResolvedValue(1);
+
+        const app = createTestApp();
+        withAuth(app, { id: 99, username: 'otheradmin', role: 'super_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app).delete('/api/users/1');
+
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('users.last_admin');
+        expect(mockUserSync.assertGoAllowsSuperAdminDelete).not.toHaveBeenCalled();
+        expect(mockDb.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['post', '/api/users', { username: 'evil', password: 'x', role: 'super_admin' }],
+        ['post', '/api/users', { username: 'evil', password: 'x', role: 'server_admin' }],
+        ['patch', '/api/users/5', { role: 'super_admin' }],
+        ['patch', '/api/users/1', { password: 'new' }],
+        ['post', '/api/users/1/reset-password', { newPassword: 'new' }],
+        ['delete', '/api/users/1', {}],
+        ['patch', '/api/users/12', { role: 'global_admin' }],
+    ])('keeps a global admin below its role: %s %s %j', async (method, path, body) => {
+        const roles = { 1: 'super_admin', 5: 'global_admin', 12: 'operator' };
+        mockDb.getUserById.mockImplementation(async (id) => ({ id, username: `user${id}`, role: roles[id] }));
+        const app = createTestApp();
+        withAuth(app, { id: 5, username: 'global', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        const res = await request(app)[method](path).send(body);
+        expect(res.status).toBe(403);
+        expect(mockDb.createUser).not.toHaveBeenCalled();
+        expect(mockDb.deleteUser).not.toHaveBeenCalled();
+        expect(mockUserSync.mirrorUpdate).not.toHaveBeenCalled();
+    });
+
+    it('lets a global admin manage operators and its own account', async () => {
+        const roles = { 5: 'global_admin', 12: 'operator' };
+        mockDb.getUserById.mockImplementation(async (id) => ({ id, username: `user${id}`, role: roles[id] }));
+        mockDb.updateUserRole = jest.fn();
+        const app = createTestApp();
+        withAuth(app, { id: 5, username: 'global', role: 'global_admin' });
+        app.use(usersRoutes);
+
+        expect((await request(app).patch('/api/users/12').send({ role: 'viewer' })).status).toBe(200);
+        expect((await request(app).patch('/api/users/5').send({ role: 'global_admin', email: 'a@b.sk' })).status).toBe(200);
+        expect((await request(app).post('/api/users').send({ username: 'worker', password: 'x', role: 'operator' })).status).toBe(200);
+    });
+});
